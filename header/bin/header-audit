@@ -1312,19 +1312,22 @@ SIG
         *) shift ;;
       esac
     done
-    stream_cmd=""
+    # The stream source is held as plain data (a file OR a dir), never as a
+    # command string: eval of a string-built command executes any `"` or `$(…)`
+    # in a path. See _waste_stream below.
+    stream_file=""; stream_dir=""
     if [ -n "$SRC" ]; then
       [ -f "$SRC" ] || { printf 'NOTE\twaste\tinput file not found: %s\n' "$SRC"; exit 0; }
       printf 'WASTE-SCOPE\tinput\t%s\n' "$SRC"
       nfiles=1
-      stream_cmd="cat \"$SRC\""
+      stream_file="$SRC"
     elif [ -n "$ALL_PROJECTS" ]; then
       tdir="$HOME/.claude/projects"
       [ -d "$tdir" ] || { printf 'NOTE\twaste\tno usage history at %s — run some sessions first\n' "$tdir"; exit 0; }
       ndirs="$(find "$tdir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
       nfiles="$(find "$tdir" -name '*.jsonl' 2>/dev/null | wc -l | tr -d ' ')"
       printf 'WASTE-SCOPE\tglobal\t%s\t%s\tproject dirs\n' "$tdir" "$ndirs"
-      stream_cmd="find \"$tdir\" -name '*.jsonl' -exec cat {} + 2>/dev/null"
+      stream_dir="$tdir"
     else
       # Default: THIS repo's transcript dir only (same key convention as `cost`).
       key="$(printf '%s' "$REPO" | sed 's/[^A-Za-z0-9]/-/g')"
@@ -1333,7 +1336,7 @@ SIG
       nfiles="$(find "$tdir" -name '*.jsonl' 2>/dev/null | wc -l | tr -d ' ')"
       printf 'WASTE-SCOPE\trepo\t%s\n' "$REPO"
       printf 'WASTE-INPUT\t%s\t%s\tfiles\n' "$tdir" "$nfiles"
-      stream_cmd="find \"$tdir\" -name '*.jsonl' -exec cat {} + 2>/dev/null"
+      stream_dir="$tdir"
     fi
 
     # Configured MCP servers: top-level keys of "mcpServers" in the repo's
@@ -1381,7 +1384,11 @@ SIG
     # counts (the scan's own silence-axis contract).
     # The multi-line lists travel via ENVIRON, not -v: BSD awk (macOS) rejects a
     # newline in a -v value ("newline in string") — the header-cost idiom.
-    eval "$stream_cmd" | HEADER_WASTE_MCP="$mcp_configured" HEADER_WASTE_SKILLS="$repo_skills" \
+    _waste_stream() {
+      if [ -n "$stream_file" ]; then cat "$stream_file"
+      else find "$stream_dir" -name '*.jsonl' -exec cat {} + 2>/dev/null; fi
+    }
+    _waste_stream | HEADER_WASTE_MCP="$mcp_configured" HEADER_WASTE_SKILLS="$repo_skills" \
       awk -v since="$SINCE" -v nfiles="$nfiles" -v mcp_file="$MCP_FILE" '
       function slug(s,  t) { t = tolower(s); gsub(/[^a-z0-9]+/, "-", t); sub(/^-+/, "", t); sub(/-+$/, "", t); return t }
       BEGIN {

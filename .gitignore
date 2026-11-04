@@ -5,3 +5,7 @@
 # Note: .claude/settings.json is intentionally NOT ignored — it's shared team config.
 # Compounding memory is kept LOCAL on this public repo (dev learnings, not product).
 .claude/memory/
+# Header runtime state (ledger, run markers, update snooze). Only .header/config
+# is team config; everything else under .header/ is per-developer and stays local.
+.header/*
+!.header/config

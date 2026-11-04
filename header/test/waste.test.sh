@@ -100,6 +100,14 @@ I="$(HOME="$sb/home" "$AU" waste --repo "$repo" --input "$tdir/sess.jsonl")"
 assert_contains "$I" $'WASTE-SCOPE\tinput\t' "--input labels the scope input"
 assert_contains "$I" $'TOOL-USE\tBash\t1\t0' "--input streams the given file"
 
+# A path is data, never code: shell metacharacters in --input must not execute
+# (regression: the stream was once a string-built command run through eval).
+inj="$sb/inj\$(id>$sb/PWNED)\"x"   # no spaces: args are word-split upstream
+mkdir -p "$inj"; cp "$tdir/sess.jsonl" "$inj/sess.jsonl"
+J="$(HOME="$sb/home" "$AU" waste --repo "$repo" --input "$inj/sess.jsonl")"
+assert_contains "$J" $'TOOL-USE\tBash\t1\t0' "--input with metacharacters in the path still streams the file"
+[ ! -e "$sb/PWNED" ]; assert_exit 0 "$?" "metacharacters in an --input path are never executed"
+
 # ── canonical ledger keys on recommendation-capable rows ──────
 assert_contains "$W" $'MCP-UNUSED\tbeta\t'"$repo/.mcp.json"$'\tkey=waste-mcp-beta' \
   "MCP-UNUSED pre-mints key=waste-mcp-<server>"
