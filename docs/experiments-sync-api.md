@@ -25,9 +25,57 @@ Content-Type: application/json
   The same experiment is sent repeatedly as it progresses (`defined → run → analyzed →
   merged`) and on every edit — each call **updates the same record**, never creates a
   duplicate. Expect **many small writes per experiment**; make the write cheap and
-  idempotent. Last-write-wins on `submitted_at` is fine.
+  idempotent. The incoming `status` is **not** last-write-wins: the server adopts it
+  only when it is a legal lifecycle transition from the stored one — see
+  [Conflict semantics](#conflict-semantics-server-side) below.
 - **Frequency:** one call per lifecycle command per experiment (`new`, `define`,
   `validate`, `run`, `analyze`, `merge`). Low volume per user, but bursty.
+
+## Conflict semantics (server-side)
+
+Since backend Phase 1C the server validates the incoming `status` against the stored
+row before adopting it. One transaction, under a row lock, four outcomes:
+
+| Situation | What the server does | Audit event |
+|---|---|---|
+| no row for `client_key` | inserts it (`201`) | — (the row is the record) |
+| incoming `status` absent or equal to stored | refreshes descriptive fields only — stored `status` **and `result`** stand | — (nothing moved) |
+| a **legal** lifecycle transition from the stored status | refreshes, adopts `status` + `result` | `state_transition` (`trigger: agent-sync`) |
+| anything else | refreshes descriptive fields; stored `status`/`result` stand | `sync_status_ignored` |
+
+"Descriptive fields" = kind, description, repo/machine identity, join keys, and the
+raw `payload` — those always refresh. `status` and the projected `result` move only
+together, on a legal transition. Server-side scheduling and user preferences
+(horizon, reminder cadence, mute) are **never** written by sync, so a re-sync cannot
+clobber what the user configured in the app.
+
+Incoming legacy words are mapped to the unified lifecycle before the check
+(`run → running`, `analyzed → verdict_pending`, `merged → concluded`; `defined` is the
+same in both). The legal transitions between states this client can name:
+
+- `defined → running` (start) · `running → verdict_pending` · `running → concluded`
+- `verdict_pending → concluded` (confirm) · `verdict_pending → running` (reject)
+- `concluded → running` (**reopen** — see below)
+- `archived` accepts nothing — a stale re-sync can no longer resurrect a dismissed row
+
+What this means for a client:
+
+- **The response does not tell you which outcome you got.** `200 {"status": "stored"}`
+  comes back either way (the v1 contract is unchanged), so a client that assumes its
+  sync always wins can be silently wrong about server state. If you need the server's
+  view, read it back: `GET /api/v2/experiments/{id}`.
+- **You cannot overwrite what the user did in the Header UI** — with one deliberate
+  exception: `concluded → running` is a *legal* transition (reopen), so re-syncing
+  `run` after the user concluded genuinely reopens the experiment. It now leaves a
+  `state_transition` event (`trigger: agent-sync`) rather than happening silently.
+- **A re-analysis that doesn't change `status` doesn't replace the stored `result`.**
+  Same-status re-syncs refresh the raw `payload` only; the projected result the
+  dashboard displays updates when a legal status move carries it.
+- **Skipping states can strand the server copy.** Sync is best-effort; if the `run`
+  sync never landed, a later `analyzed` arrives as `defined → verdict_pending` — not a
+  legal edge, so it is ignored. (A `merged` arriving over a stored `run` IS legal:
+  `running → concluded`.) The descriptive fields still refresh; only the lifecycle
+  state stays behind.
 
 ---
 
@@ -40,7 +88,7 @@ Top level:
 | `v` | int | Payload schema version (currently `1`). Version your parser on this. |
 | `client_key` | string | **Idempotency key.** `<installation_id>:<experiment_id>`. Stable across re-syncs of the same experiment from the same machine. |
 | `skill_version` | string | Header skill version that produced the payload (e.g. `0.14.0`). |
-| `submitted_at` | string (ISO-8601 UTC) | When the client sent it. Use for last-write-wins / "last synced". |
+| `submitted_at` | string (ISO-8601 UTC) | When the client sent it. Display as "last synced". **Not a conflict-resolution key** — the server resolves status conflicts by transition legality, not recency. |
 | `experiment` | object | See below. Always present. |
 | `hypothesis` | object \| null | The claim this experiment tests (`statement`) plus audit-finding provenance. `null` only when the spec has no statement and no finding. |
 | `audit_basis` | object | Which topic/goal/briefing the hypothesis came from. Fields may be empty strings. |
@@ -55,7 +103,7 @@ Top level:
 | `id` | string | Client-local experiment id (unique per machine; globally unique with `installation_id`). |
 | `kind` | string enum | `harness-change` \| `model-swap` \| `engine-swap` \| `generic`. (`engine-swap` = a model and/or reasoning-effort change, e.g. `adopt`. May carry other values if a future client sets a precise kind — treat as a label.) |
 | `description` | string | Human title of the experiment. Safe to display. |
-| `status` | string enum | `defined` \| `run` \| `analyzed` \| `merged`. **This is the "last status" the UI tracks.** Monotonic in normal use but don't assume it — trust each upsert. |
+| `status` | string enum | `defined` \| `run` \| `analyzed` \| `merged`. **This is the "last status" the UI tracks.** Monotonic in normal use but don't assume it — the server adopts it only when it is a legal transition from the stored status (see [Conflict semantics](#conflict-semantics-server-side)). |
 | `replicates` | int \| null | Replicates per (task, arm). |
 | `non_inferiority_margin` | float \| null | δ for the success-rate non-inferiority gate. |
 | `commit_ref` | string | The pinned git ref (e.g. `HEAD`). |
@@ -165,6 +213,11 @@ Emitted verbatim from the client's analysis. **`cost` is the billed/"win" metric
 
 The client surfaces `url` to the user ("view it at …"). `id` is your server-side record id.
 
+`status: "stored"` means the **record** was persisted — not that the incoming
+`experiment.status` was adopted. An illegal lifecycle move gets this same response
+while the server keeps its own state (see
+[Conflict semantics](#conflict-semantics-server-side)).
+
 **Errors** (follow the existing skill error conventions):
 
 | HTTP | Body `error.code` | When | Client behavior |
@@ -193,16 +246,76 @@ brief outage or partial deploy is safe.
 - `hypothesis.ledger_key` is a **client-local label**, not an FK — index it for grouping
   but don't assume it resolves to a server row.
 
-## Read endpoints the UI will need (not called by the skill — for your dashboard)
+## Beyond sync: the v2 lifecycle surface
 
-These aren't part of the client contract, but the dashboard needs them:
+The sync endpoint above is the v1 record/display door. Since backend Phase 1C the
+**entire v2 experiment lifecycle** is reachable with the same `hdr_sk_` key — an agent
+can capture, define, conclude and archive without the user opening the app:
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/api/v2/experiments` | v1 sync (this document) |
+| `POST` | `/api/v2/experiments/capture` | capture an insight from a briefing (free) |
+| `POST` | `/api/v2/experiments/{id}/upgrade` | attach hypothesis/criterion/horizon (the Pro gate) |
+| `POST` | `/api/v2/experiments/{id}/start` | begin; consumes the per-account running cap |
+| `POST` | `/api/v2/experiments/{id}/conclude` | record a verdict; attributed (see below) |
+| `POST` | `/api/v2/experiments/{id}/reject` | "not yet" — extend instead of concluding |
+| `POST` | `/api/v2/experiments/{id}/archive` | terminal dismiss |
+| `PATCH` | `/api/v2/experiments/{id}/routing` | email/reminder/mute preferences |
+| `GET` | `/api/v2/experiments?repo=<key>&status=<s>&since=<iso>` | list for the account |
+| `GET` | `/api/v2/experiments/{id}` | one experiment + its result |
+
+Responses carry `lifecycle_status` with the unified vocabulary
+(`captured | defined | running | verdict_pending | concluded | archived`) alongside
+the legacy `status` word this document uses.
+
+### `POST /api/v2/experiments/{id}/reject`
+
+The "not yet" answer to a drafted verdict: moves `verdict_pending → running` with an
+extended horizon and clears the drafted verdict from `result` (it survives in the
+audit trail).
 
 ```
-GET /api/v2/experiments?repo=<key>&status=<s>&since=<iso>   # list for the account
-GET /api/v2/experiments/{id}                                # one experiment + its result/history
+POST /api/v2/experiments/{id}/reject
+Authorization: Bearer hdr_sk_...
+Content-Type: application/json
+
+{
+  "horizon": "30d",                 // optional: 7d | 15d | 30d | 90d
+                                    // omitted → the experiment's original horizon
+  "note": "needs another cycle"     // optional
+}
 ```
 
-Shape them however suits the UI; the write contract above is the fixed part.
+- `409` unless the experiment is exactly in `verdict_pending`.
+- `422` if no horizon can be resolved (none in the body, none stored), or the token is
+  outside `7d | 15d | 30d | 90d`.
+- `429` if the account is at its running cap — re-entering `running` consumes it.
+
+Returns the updated experiment.
+
+### Verdicts are attributed (`confirmed_by`)
+
+A conclude through an `hdr_sk_` key records `"confirmed_by": "agent"` (and
+`"source": "agent"`) in the stored result; a conclude by the user in the app records
+`"user"`. Header weights these as a signal-quality tier —
+`user_override > user_confirm > agent_confirm > auto_confirmed` — so an
+agent-confirmed verdict is deliberately weaker evidence than a human-confirmed one.
+The value derives from the credential; it **cannot** be set from the request body.
+
+### Keys that require owner approval to start
+
+API keys are trusted by default — an agent can capture, upgrade, conclude, reject and
+archive freely. A key whose owner switched on the approval requirement gets, on
+`POST /api/v2/experiments/{id}/start` **only**:
+
+```
+403 {"detail": "This API key requires owner approval to start experiments — start it from the app."}
+```
+
+Every other endpoint stays open to that key. This is **not transient — do not
+retry.** Surface it and tell the user to start the experiment in Header; the
+experiment waits in `defined` and nothing is lost.
 
 ---
 
